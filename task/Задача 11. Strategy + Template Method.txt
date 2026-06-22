@@ -1,0 +1,182 @@
+Название проекта: CrossPlatformUISimulator (Часть 11: Strategy +
+Template Method)
+Контекст расширения
+В предыдущих частях вы реализовали структуру, оптимизацию, маршрутизацию, состояния, снапшоты,
+нотификации, снапшоты и деконфликт взаимодействия. При переходе к сложным UI-сценариям
+выявились две новые архитектурные боли:
+1. Жёсткая привязка алгоритмов: расчёт макетов, валидация ввода, анимационные кривые и
+пайплайны рендеринга захардкожены в компонентах. Добавление нового алгоритма требует
+модификации существующего кода, нарушает OCP и усложняет тестирование.
+2. Дублирование скелетов процессов: жизненные циклы компонентов, диалогов и команд
+содержат повторяющуюся последовательность шагов (Init → Load → Validate → Render →
+Cleanup), где варьируются только отдельные этапы. Наследование или условная логика приводят
+к fragile base class-антипаттерну и регрессиям.
+Теперь система должна:
+Внедрить семейство взаимозаменяемых алгоритмов, инкапсулированных в отдельных объектах,
+позволяя контексту динамически переключать стратегию без изменения клиентского кода.
+Определить фиксированный каркас алгоритма в базовом классе, вынося вариативные шаги в
+защищённые хуки, гарантируя соблюдение порядка выполнения и инвариантов.
+Гарантировать, что новые паттерны не дублируют State/Decorator, не создают God Base Class,
+не нарушают инкапсуляцию Memento и остаются совместимыми с Observer, Command и Proxy.
+
+Часть 31: Strategy (Алгоритмический полиморфизм)
+Методологическое предупреждение
+В современном C# Strategy часто реализуется через делегаты (Func<>, Action<>), default interface
+methods, pipeline-архитектуру (IPipelineBehavior) или политику-based дизайн
+(System.ComponentModel.DataAnnotations, FluentValidation). Ручная реализация через интерфейсы
++ композицию оставлена строго для педагогических целей: формирования понимания контрактной
+инкапсуляции алгоритмов, безопасного переключения контекста, и явного разделения стратегии и
+состояния. В ~75–85% production-сценариев делегаты или функциональные композиции
+предпочтительнее.
+
+Требования
+1. Определите интерфейс стратегии:
+
+public interface ILayoutStrategy
+{
+IReadOnlyDictionary<IUIComponent, Rectangle> CalculateBounds(
+IContainerComponent container,
+
+1/4
+
+LayoutContext context);
+}
+
+LayoutContext должен быть readonly record struct с параметрами Padding, Spacing,
+AvailableSize, DpiScale.
+2. Реализуйте минимум три стратегии:
+StackLayoutStrategy → последовательное размещение по вертикали/горизонтали.
+GridLayoutStrategy → размещение по строкам/столбцам с весами.
+FreeFormLayoutStrategy → размещение по абсолютным координатам из ExtrinsicState
+компонентов.
+3. Интеграция с существующими паттернами:
+IContainerComponent хранит private ILayoutStrategy _layoutStrategy; и делегирует
+CalculateBounds().
+Смена стратегии возможна в runtime через SetLayoutStrategy(ILayoutStrategy
+newStrategy). Переключение должно быть потокобезопасным (Interlocked.Exchange
+или lock).
+Facade.ApplyLayout() вызывает стратегию, а затем передаёт результаты в Command или
+напрямую обновляет ExtrinsicState.
+Observer публикует событие LayoutRecalculated после успешного расчёта.
+4. Запрещено:
+Использовать switch/if в клиентском коде для выбора алгоритма.
+Хранить изменяемое состояние внутри стратегии без явной изоляции (стратегия должна
+быть stateless или использовать immutable контекст).
+Нарушать инкапсуляцию Proxy/Decorator: стратегия работает с IUIComponent, не должна
+кастить к конкретным реализациям.
+
+Технические ограничения
+Все стратегии должны быть record или class с readonly полями. Конструкторы принимают
+только конфигурацию.
+CalculateBounds() не должен мутировать дерево. Возвращает readonly-словарь. Мутации
+применяются отдельно через Command или Builder.
+Запрещено использовать dynamic или reflection для диспетчеризации.
+
+Часть 32: Template Method (Каркас процесса с хуками)
+Методологическое предупреждение
+В промышленном .NET Template Method часто заменяется композицией + делегатами, default interface
+methods, MediatR-пайплайнами или декларативными атрибутами ([Initialize], [OnRender]). Ручная
+реализация через абстрактные классы оставлена для формирования понимания инвариантов
+алгоритмического скелета, контрактов переопределения, и предотвращения Fragile Base Class. В
+~60–70% новых систем композиция предпочтительнее наследования, но Template Method остаётся
+валидным для фреймворковых базовых классов и жизненных циклов.
+
+Требования
+2/4
+
+1. Определите абстрактный класс UIComponentLifecycleBase с финализированным скелетом:
+
+public abstract class UIComponentLifecycleBase
+{
+public sealed void ExecuteLifecycle(UIContext ctx)
+{
+Initialize(ctx);
+LoadResources(ctx);
+ApplyTheme(ctx);
+if (!Validate(ctx)) { OnValidationFailed(ctx); return; }
+PreRender(ctx);
+Render(ctx);
+PostRender(ctx);
+Cleanup(ctx);
+}
+protected abstract void Initialize(UIContext ctx);
+protected virtual void LoadResources(UIContext ctx) { /* default */ }
+protected virtual void ApplyTheme(UIContext ctx) { /* default */ }
+protected abstract bool Validate(UIContext ctx);
+protected virtual void OnValidationFailed(UIContext ctx) { /* hook */ }
+protected virtual void PreRender(UIContext ctx) { /* hook */ }
+protected abstract void Render(UIContext ctx);
+protected virtual void PostRender(UIContext ctx) { /* hook */ }
+protected virtual void Cleanup(UIContext ctx) { /* default */ }
+}
+
+2. Реализуйте минимум два наследника:
+StandardComponentLifecycle → базовая реализация для Button, Label, CheckBox.
+ComplexContainerLifecycle → переопределяет LoadResources (загружает детей),
+Validate (валидирует вложенные узлы), Render (делегирует LayoutStrategy).
+3. Интеграция с существующими паттернами:
+Facade вызывает ExecuteLifecycle() на корневом компоненте.
+Внутри шагов используются Observer (нотификация LifecycleStepCompleted), State
+(проверка CanRender), Mediator (координация детей).
+Memento должен фиксировать состояние до/после выполнения шаблона. Restore() не
+должен вызывать ExecuteLifecycle() автоматически (избежание side-effects).
+Command может оборачивать вызов ExecuteLifecycle() для поддержки undo/redo.
+4. Запрещено:
+Переопределять sealed метод ExecuteLifecycle().
+Вызывать шаги вне порядка, определённого в скелете.
+Использовать protected поля для хранения состояния; состояние должно
+инкапсулироваться в Context или Memento.
+Нарушать контракт хуков: PreRender не должен мутировать данные, используемые Render.
+
+Технические ограничения
+Все переопределённые методы должны вызывать base.*() только если это явно разрешено
+контрактом.
+3/4
+
+UIContext должен быть record с init-свойствами, передаваться по ссылке только для чтения.
+Потокобезопасность: ExecuteLifecycle() не гарантирует thread-safety. Клиент должен вызывать
+его из одного потока или синхронизировать снаружи. Явно документируйте это.
+
+Часть 33: Сквозная интеграция всех ~22 паттернов
+1. Создайте LifecycleStrategyRunner, который:
+Строит дерево через Facade + Builder, применяет Flyweight, Proxy, Decorator.
+Назначает StackLayoutStrategy панели, оборачивает компоненты в
+StandardComponentLifecycle.
+Вызывает Facade.ExecuteLifecycle(), демонстрируя порядок шагов, хуки и валидацию.
+Динамически меняет стратегию на GridLayoutStrategy через Command.
+Observer публикует события перехода, Mediator маршрутизирует их в Telemetry
+(Singleton).
+Демонстрирует Memento-снапшот до/после жизненного цикла, Undo через Command.
+Фиксирует метрики: время выполнения шагов, количество валидаций, переключений
+стратегий, потреблений памяти.
+2. Реализуйте экспериментальную валидацию (обязательно):
+Strategy dispatch overhead: Сравните время вызова стратегии через интерфейс vs через
+Func<LayoutContext, IReadOnlyDictionary<...>> на 10 000 итерациях. Ожидаемый
+overhead интерфейса: ≤5–8% (JIT-девирутуализация может нивелировать разницу).
+Template Method vs Composition: Сравните время выполнения скелета с наследованием vs
+композиция + делегаты. Ожидаемый overhead наследования: ≤3%, но разница в поддержке/
+тестируемости должна быть явно задокументирована.
+Используйте BenchmarkDotNet. Документируйте warmup, погрешность, GC-давление,
+режим JIT (Release, x64).
+3. Напишите минимум 14 unit-тестов:
+Strategy: CalculateBounds возвращает корректные координаты для Stack/Grid.
+Strategy: переключение стратегии в runtime атомарно, старые расчёты не ломаются.
+Template Method: ExecuteLifecycle вызывает шаги в точном порядке.
+Template Method: Validate возвращает false → вызывается OnValidationFailed, Render
+пропускается.
+Template Method: попытка переопределить sealed метод → ошибка компиляции.
+Integration: Observer получает LifecycleStepCompleted для каждого шага.
+Integration: State блокирует Render в LoadingState, хук PreRender не выполняется.
+Integration: Memento восстанавливает состояние без повторного вызова шаблона.
+Integration: Command оборачивает ExecuteLifecycle, Undo откатывает изменения.
+Тест на отсутствие memory leak при 50 000 переключений стратегий и циклов жизненного
+цикла.
+Тест на потокобезопасность SetLayoutStrategy при параллельных вызовах.
+Тест на OCP: добавление новой стратегии/наследника не ломает существующие.
+Тест на валидацию null/невалидных контекстов/пустых деревьев.
+Тест на разделение ответственности: Strategy не знает о Template Method, Template
+Method не знает о конкретных стратегиях (работает через IContainerComponent).
+
+4/4
+
+

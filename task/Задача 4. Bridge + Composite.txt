@@ -1,0 +1,135 @@
+Название проекта:
+CrossPlatformUISimulator (Часть 4:
+Bridge + Composite)
+Контекст расширения
+В предыдущих частях вы реализовали механизмы создания (Factory Method, Abstract Factory), пошаговой
+сборки (Builder), клонирования (Prototype), интеграции несовместимых API (Adapter) и централизованной
+телеметрии (Singleton). Теперь система должна:
+1. Поддерживать иерархическую структуру UI-элементов (окно → панель → кнопка/текст), где операции
+применяются как к отдельным листьям, так и к контейнерам единообразно.
+2. Разделить абстракцию компонента (логика состояния, события, позиционирование) от реализации
+отрисовки (растровый движок, векторный рендерер, legacy-адаптер), позволяя им эволюционировать
+независимо и переключаться в runtime.
+3. Гарантировать, что новые паттерны не нарушат контракты фабрик, билдеров и прототипов, а также не
+создадут циклических зависимостей или God-object антипаттернов.
+
+Часть 10: Composite (Иерархическая
+структура UI)
+Требования
+1. Определите базовый интерфейс IUIComponent с общими операциями:
+
+public interface IUIComponent
+{
+string Id { get; }
+Rectangle BoundingBox { get; }
+void Render(IRenderingContext ctx);
+void SetPosition(Point position);
+T? FindById<T>(string id) where T : class, IUIComponent;
+}
+
+2. Реализуйте безопасную (Safe) композицию, а не прозрачную:
+ILeafComponent : IUIComponent → для атомарных виджетов (Button, Label, Checkbox).
+
+IContainerComponent : IUIComponent → для составных элементов (Panel, Dialog, Window).
+Добавляет методы AddChild(IUIComponent), RemoveChild(IUIComponent),
+IReadOnlyList<IUIComponent> Children { get; }.
+Запрещено помещать Add/Remove в базовый IUIComponent (нарушение LSP, риск вызова
+button.Add(...)).
+3. Интеграция с существующими паттернами:
+Builder должен возвращать IContainerComponent, собирая дерево через AddChild.
+Prototype должен обеспечивать глубокое клонирование поддеревьев:
+ContainerComponent.Clone() рекурсивно клонирует всех детей.
+FindById<T> должен использовать обход дерева (DFS или BFS) без рекурсивного переполнения
+стека (допустим явный Stack<T>).
+4. Реализуйте валидацию структуры:
+Запрет циклических ссылок (panel.Add(child), где child уже содержит panel в своём
+поддереве).
+Запрет дублирования Id в одном поддереве контейнера.
+Исключения должны бросаться до финализации Builder.Build().
+
+Технические ограничения
+Children возвращает IReadOnlyList<IUIComponent> или IReadOnlyCollection<IUIComponent>.
+Запрещено использовать dynamic или reflection для обхода дерева.
+Все компоненты должны быть потокобезопасны только при чтении. Мутации дерева разрешены только в
+фазе построения (Builder) или через явные Lock/SemaphoreSlim с документацией.
+
+Часть 11: Bridge (Разделение
+абстракции и реализации)
+Требования
+1. Определите интерфейс реализации IRenderingStrategy:
+
+public interface IRenderingStrategy
+{
+void DrawBackground(Rectangle rect, Color fill);
+void DrawBorder(Rectangle rect, Color stroke, float thickness);
+void DrawText(string text, FontMetrics font, Point position, Color color);
+bool HitTest(Rectangle bounds, Point cursor);
+void DisposeResources(); // для неуправляемых/тяжёлых ресурсов
+}
+
+2. Реализуйте абстрактный класс-мост UIComponentBase : IUIComponent:
+Содержит protected IRenderingStrategy _renderingStrategy;
+Делегирует Render() вызовам _renderingStrategy.Draw*().
+Предоставляет метод SwitchRenderingStrategy(IRenderingStrategy newStrategy) для
+runtime-замены.
+Наследники (ButtonComponent, PanelComponent, LabelComponent) реализуют бизнес-логику
+(состояние, события, позиционирование), но не трогают код отрисовки напрямую.
+3. Интеграция с другими паттернами:
+Abstract Factory создаёт начальные IRenderingStrategy для выбранной темы.
+Adapter из Части 3 должен быть реализован как LegacyEngineRenderingAdapter :
+IRenderingStrategy, оборачивая LegacyGraphicsEngine и маппя вызовы.
+Prototype.Clone() должен клонировать конфигурацию состояния, но не клонировать саму
+стратегию отрисовки (стратегия может содержать тяжёлые GPU-ресурсы; клон получает ссылку
+на ту же стратегию или копию конфигурации, в зависимости от выбора, который должен быть явно
+задокументирован и протестирован).
+4. Демонстрация независимой эволюции:
+Добавьте новую абстракцию (SliderComponent) без изменения IRenderingStrategy.
+Добавьте новую реализацию (VectorSvgRenderingStrategy) без изменения абстракций
+компонентов.
+Докажите, что обе операции не требуют модификации существующего кода (OCP).
+
+Технические ограничения
+Запрещено использовать множественное наследование или dynamic для делегирования.
+SwitchRenderingStrategy() должен валидировать совместимость (например, запрещать подмену
+VectorRenderingStrategy в компоненте, ожидающем растровые координаты).
+Все ресурсы стратегии должны корректно освобождаться (IDisposable/SafeHandle или явный
+DisposeResources()).
+
+Часть 12: Сквозная интеграция всех
+восьми паттернов
+1. Создайте EndToEndIntegrationRunner, который:
+Инициализирует IThemeFactory (Abstract Factory) → получает IRenderingStrategy.
+Строит иерархию через Director + Builder → возвращает IContainerComponent (Composite).
+Внутри Builder компоненты создаются через IWidgetFactory (Factory Method) и наследуют
+UIComponentBase (Bridge).
+Демонстрирует runtime-переключение рендерера для отдельной панели:
+panel.SwitchRenderingStrategy(debugStrategy).
+Клонирует поддерево (Prototype), модифицирует клон, проверяет независимость состояний.
+
+Адаптер (LegacyEngineRenderingAdapter) подключается как альтернативная стратегия
+отрисовки.
+Все операции логируются через IApplicationTelemetry (Singleton).
+2. Реализуйте бенчмарк обхода дерева (обязательно):
+Сравните производительность DFS-обхода с рекурсией vs явным Stack<T> на дереве из 10 000
+узлов.
+Зафиксируйте аллокации памяти и время выполнения через BenchmarkDotNet или встроенный
+System.Diagnostics.Stopwatch + GC.GetAllocatedBytesForCurrentThread().
+Ожидаемый результат: итеративный обход не должен превышать рекурсивный по времени более
+чем на 15%, но должен гарантировать отсутствие StackOverflowException.
+3. Напишите минимум 12 unit-тестов:
+Composite: FindById находит элемент на глубине 5+ уровней.
+Composite: попытка добавить циклическую ссылку → InvalidOperationException.
+Composite: Clone() создаёт независимое поддерево (изменение ребёнка клона не ломает
+оригинал).
+Bridge: SwitchRenderingStrategy() корректно делегирует Render().
+Bridge: новая абстракция (SliderComponent) работает без изменения IRenderingStrategy.
+Bridge: новая стратегия (VectorStrategy) работает с существующими компонентами.
+Adapter: LegacyEngineRenderingAdapter маппит вызовы и корректно обрабатывает отсутствие
+методов.
+Интеграция: Builder собирает дерево, применяет Bridge, логирует в Singleton.
+Тест на отсутствие memory leak при 1000 переключений стратегий.
+Тест на IReadOnlyList невозможность мутации Children снаружи.
+Тест на потокобезопасность чтения дерева (Parallel.For + FindById).
+Тест на OCP: добавление нового компонента/стратегии не ломает существующие тесты.
+
+

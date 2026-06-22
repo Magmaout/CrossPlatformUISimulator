@@ -1,0 +1,157 @@
+Название проекта: CrossPlatformUISimulator (Часть 6: Flyweight +
+Proxy)
+Контекст расширения
+В предыдущих частях вы реализовали создание, сборку, клонирование, иерархическую композицию,
+разделение абстракции/реализации, динамическое расширение поведения и координацию подсистем.
+При масштабировании до ≥10 000 UI-элементов система столкнулась с двумя проблемами:
+1. Избыточное потребление памяти: одинаковые шрифты, иконки, палитры цветов и стили
+дублируются в каждом узле дерева.
+2. Медленный холодный старт: тяжёлые графические ресурсы (битмапы, внешние конфигурации,
+сетевые ассеты) загружаются синхронно при сборке дерева, даже если они не попадают в область
+видимости.
+Теперь система должна:
+Разделить внутреннее (intrinsic) и внешнее (extrinsic) состояние компонентов, обеспечив
+совместное использование неизменяемых данных.
+Внедрить контролируемый доступ к тяжёлым ресурсам и поддеревьям, загружая их только при
+необходимости или ограничивая мутации после финализации.
+Гарантировать, что оптимизации не нарушат контракты Composite, Prototype, Bridge и Facade.
+
+Часть 16: Flyweight (Совместное использование неизменяемого
+состояния)
+Требования
+1. Определите интерфейс IUIStyleFlyweight (или разделите на IFontFlyweight, IIconFlyweight,
+IColorPaletteFlyweight):
+
+public interface IUIStyleFlyweight
+{
+Guid StyleId { get; }
+FontMetrics Font { get; }
+ColorPalette Palette { get; }
+byte[]? IconBytes { get; } // или ReadOnlyMemory<byte>
+// Только чтение. Никаких сеттеров.
+}
+
+2. Реализуйте FlyweightFactory с методом IUIStyleFlyweight GetFlyweight(StyleKey key):
+StyleKey должен быть record struct с IEquatable<StyleKey>.
+Фабрика гарантирует возврат одного и того же экземпляра для идентичных ключей в
+пределах жизненного цикла приложения.
+Потокобезопасная инициализация без ручных lock: используйте
+ConcurrentDictionary<StyleKey, Lazy<IUIStyleFlyweight>> или ImmutableDictionary
+с Interlocked.CompareExchange.
+1/4
+
+3. Интеграция с существующими паттернами:
+IUIComponent хранит только extrinsic state: Position, Size, TextContent, Enabled, ZIndex.
+Builder запрашивает flyweight через фабрику и привязывает его к компоненту на этапе
+сборки.
+Prototype.Clone() клонирует extrinsic state, но сохраняет ссылку на тот же flyweight.
+Докажите через тесты, что после клонирования ReferenceEquals(original.Flyweight,
+clone.Flyweight) == true.
+Bridge-стратегия отрисовки использует flyweight-данные для конфигурации GPU/растровых
+операций.
+4. Запрещено:
+Хранить изменяемое состояние в flyweight.
+Использовать flyweight как кэш вычисленных значений (это задача Memoization/Cache, а не
+Flyweight).
+Создавать flyweight через new в клиентском коде; только через FlyweightFactory.
+
+Технические ограничения
+Flyweight-объекты должны быть readonly или record с init-свойствами.
+Фабрика должна экспортировать метрики: Hits, Misses, TotalInstancesCreated (логируются
+через Singleton).
+Запрещено использовать string.Intern() как замену factory; требуется явное управление
+жизненным циклом.
+
+Часть 17: Proxy (Контроль доступа и ленивая инициализация)
+Методологическое предупреждение
+В современном .NET Proxy часто реализуется через Lazy<T>, MemoryCache, IAsyncLazy, DI-прокси
+(Castle DynamicProxy, Microsoft.Extensions.DependencyInjection interceptors) или virtualметоды с override. Ручная реализация оставлена для формирования понимания прозрачного контроля
+доступа, гранулярной ленивой загрузки и инвариантов защиты. В задании Proxy ограничен двумя
+ролями: Virtual Proxy и Protection Proxy.
+
+Требования
+1. Определите интерфейс прокси ILazyComponentProxy : IUIComponent:
+
+public interface ILazyComponentProxy : IUIComponent
+{
+bool IsMaterialized { get; }
+void Materialize();
+IUIComponent GetRealSubject(); // Доступ только для диагностики/тестов
+}
+
+2. Реализуйте два типа прокси:
+Virtual Proxy: Обёртка над IUIComponent, содержащая только StyleKey и
+ExtrinsicStateConfig. Реальный компонент создаётся через IWidgetFactory только при
+2/4
+
+первом вызове Render(), FindById() или Materialize().
+Protection Proxy: Обёртка над готовым IUIComponent, блокирующая мутации
+(SetPosition, SetText, AddChild) после вызова LockComponent(). Вызов мутаторов после
+блокировки бросает InvalidOperationException.
+3. Интеграция с существующими паттернами:
+Builder может возвращать ILazyComponentProxy вместо тяжёлых компонентов для
+ускорения сборки дерева.
+Composite.FindById<T>() должен корректно обходить прокси: если найденный узел —
+прокси, он должен материализоваться или вернуть null/бросить
+NotInitializedException в зависимости от контракта (выберите и зафиксируйте).
+Decorator может оборачивать прокси, но порядок вызовов должен быть детерминирован:
+Decorator → Proxy → RealComponent или Proxy → Decorator → RealComponent.
+Задокументируйте выбор.
+Facade.ApplyGlobalTheme() должен корректно работать с прокси (обновлять StyleKey
+без полной материализации, если возможно).
+4. Запрещено:
+Прокси не должен дублировать логику Decorator (добавление поведения) или Adapter
+(преобразование интерфейса).
+Прямой доступ к RealSubject без проверки IsMaterialized.
+Хранить ссылки на реальные объекты в static или глобальных кэшах без контроля
+времени жизни.
+
+Технические ограничения
+Материализация должна быть потокобезопасной (Lazy<T> или volatile + Interlocked).
+Прокси должен реализовывать все методы IUIComponent, делегируя их реальному объекту после
+инициализации.
+ProtectionProxy должен использовать флаговое состояние или Immutable-снимок для
+предотвращения мутаций.
+
+Часть 18: Сквозная интеграция всех двенадцати паттернов
+1. Создайте ScaleTestRunner, который:
+Инициализирует FlyweightFactory с 5 уникальными стилями и IWidgetFactory.
+Через Facade строит дерево из 5 000 узлов: 3 000 с прокси (Virtual), 2 000 с реальными
+компонентами, все разделяют 5 flyweight-стилей.
+Применяет BorderDecorator и RenderLogDecorator к части узлов.
+Вызывает Render() на поддереве, провоцируя материализацию ~30% прокси.
+Блокирует 1 000 узлов через ProtectionProxy.
+Клонирует поддерево (Prototype), проверяет, что flyweight-ссылки сохранены, а extrinsic
+state скопирован.
+Фиксирует метрики через Singleton.
+2. Реализуйте экспериментальную валидацию (обязательно):
+Flyweight: Замерьте количество созданных экземпляров стилей без фабрики vs с фабрикой.
+Ожидаемое сокращение: ~80–95% (зависит от распределения стилей; требует
+подтверждения тестом).
+3/4
+
+Proxy: Замерьте время сборки дерева с new vs с VirtualProxy. Ожидаемое ускорение
+холодного старта: ≥40% при условии, что материализация отложена.
+Используйте BenchmarkDotNet или System.Diagnostics +
+GC.GetTotalMemory(forceFullCollection: true). Явно документируйте погрешность
+измерений.
+3. Напишите минимум 14 unit-тестов:
+Flyweight: идентичные ключи → ReferenceEquals возвращает true.
+Flyweight: Prototype.Clone() сохраняет ссылку на flyweight, копирует extrinsic state.
+Flyweight: ConcurrentDictionary/Lazy гарантирует потокобезопасную инициализацию
+(Parallel.For).
+Proxy: IsMaterialized == false до вызова Render()/FindById().
+Proxy: материализация происходит ровно один раз.
+Proxy: ProtectionProxy бросает InvalidOperationException после Lock().
+Proxy: Composite.FindById корректно обходит/материализует прокси.
+Интеграция: Decorator → Proxy → RealComponent → корректный порядок вызовов.
+Интеграция: Facade обновляет StyleKey прокси без полной материализации.
+Тест на отсутствие memory leak при 10 000 переключений стилей и материализаций.
+Тест на потокобезопасность FlyweightFactory.GetOrAdd.
+Тест на OCP: новый стиль/прокси не ломает существующие тесты.
+Тест на IReadOnlyList<Children> в Composite после внедрения прокси.
+Тест на валидацию null/невалидных конфигураций в Builder/Proxy.
+
+4/4
+
+

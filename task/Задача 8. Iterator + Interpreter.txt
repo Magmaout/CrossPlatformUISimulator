@@ -1,0 +1,172 @@
+Название проекта: CrossPlatformUISimulator (Часть 8: Iterator +
+Interpreter)
+Контекст расширения
+В предыдущих частях вы реализовали структуру компонентов, оптимизацию памяти, динамическое
+поведение, маршрутизацию событий и инкапсуляцию действий. При переходе к декларативной
+конфигурации и сложным запросам к UI-дереву система столкнулась с новыми ограничениями:
+1. Жёстко закодированные обходы: существующий FindById и Render используют
+фиксированные стратегии. Нет способа динамически переключаться между DFS/BFS, фильтровать
+узлы по состоянию или безопасно итерировать дерево, содержащее VirtualProxy и цепочки
+Decorator, без раскрытия внутренней структуры Composite.
+2. Отсутствие декларативного управления: каждая операция требует императивного вызова
+методов. Нет простого языка запросов/действий для конфигурации UI в runtime, загрузки
+пресетов или интеграции с внешними конфигураторами.
+Теперь система должна:
+Предоставить унифицированный, расширяемый механизм последовательного доступа к
+элементам иерархии без нарушения инкапсуляции Composite и с учётом состояний
+Proxy/Decorator.
+Ввести простой, строго ограниченный предметно-ориентированный язык (DSL) для запросов к
+дереву и генерации Command, с парсингом, построением AST и интерпретацией в контексте UIподсистемы.
+Гарантировать, что новые паттерны не нарушат контракты фабрик, билдеров, прокси и команд, а
+также не создадут скрытых состояний или гонок данных.
+
+Часть 22: Iterator (Безопасный обход иерархии)
+Методологическое предупреждение
+В современном C# Iterator почти полностью абстрагирован за IEnumerable<T>, IEnumerator<T> и
+yield return. Ручная реализация MoveNext()/Reset() оставлена строго для педагогических целей:
+понимания управления состоянием обхода, deferred execution, и корректной работы с древовидными
+структурами, содержащими прокси и декораторы. В ~90% production-сценариев используется yield
+return или LINQ.
+
+Требования
+1. Определите интерфейсы, соответствующие каноническому Iterator:
+
+public interface IUIComponentIterator : IEnumerator<IUIComponent>
+{
+// Наследует IEnumerator: Current, MoveNext(), Reset(), Dispose()
+}
+public interface IIteratorFactory
+1/4
+
+{
+IUIComponentIterator CreateDfs(IUIComponent root, Func<IUIComponent,
+bool>? predicate = null);
+IUIComponentIterator CreateBfs(IUIComponent root, Func<IUIComponent,
+bool>? predicate = null);
+IUIComponentIterator CreateProxyAware(IUIComponent root); // Пропускает
+неинициализированные VirtualProxy
+}
+
+2. Реализуйте минимум два явных итератора (без yield return для демонстрации state machine):
+DepthFirstIterator → использует явный Stack<IUIComponent>. Должен корректно
+обходить Composite, раскрывать Decorator (или обходить его как узел, выбор должен быть
+задокументирован), и пропускать VirtualProxy.IsMaterialized == false (или бросать
+IteratorNotInitializedException при попытке доступа, в зависимости от контракта).
+FilteredIterator → оборачивает базовый итератор, применяет Func<IUIComponent,
+bool> predicate в MoveNext(), пропускает неподходящие узлы без нарушения
+последовательности.
+3. Интеграция с существующими паттернами:
+Итератор должен работать поверх Composite-дерева, не раскрывая Children наружу.
+Facade должен предоставлять методы GetIterator(TraversalStrategy strategy).
+Command-объекты, требующие обхода (например, ApplyThemeToAllCommand), должны
+использовать IUIComponentIterator, а не рекурсию.
+Prototype.Clone() не должен ломать итераторы: после клонирования старые итераторы
+остаются валидными для оригинала, новые создаются для клона.
+4. Запрещено:
+Возвращать List<IUIComponent> или материализовать всё дерево в память перед
+обходом.
+Использовать dynamic или reflection для доступа к Children.
+Игнорировать IDisposable (стек/очередь должны очищаться).
+
+Технические ограничения
+Явная реализация IEnumerator<T> для демонстрации управления состоянием. Дополнительно
+разрешается показать эквивалент через yield return в отдельном тесте/комментарии.
+Итератор должен быть struct или class с readonly полями где возможно. Current должен
+бросать InvalidOperationException до первого MoveNext() или после окончания.
+Потокобезопасность не требуется для чтения, но должна быть явно задокументирована стратегия
+(snapshot vs live traversal).
+
+Часть 23: Interpreter (Декларативный UI-DSL)
+Методологическое предупреждение
+В современном .NET ручные интерпретеры встречаются редко. Вместо них используются парсергенераторы (ANTLR, Parlot, Sprache), System.Linq.Expressions, System.Text.Json-модели, или
+готовые DSL-фреймворки. Ручная реализация оставлена для формирования понимания AST,
+terminal/non-terminal expressions, и контекстной интерпретации без фреймворковой магии.
+2/4
+
+Требования
+1. Определите грамматику (ограниченную, учебную):
+
+Statement → Query | CommandChain
+Query
+→ "SELECT" TypeSelector ["WHERE" Predicate]
+CommandChain → "EXECUTE" Action ["->" Action]*
+TypeSelector → "<Button>" | "<Panel>" | "<*>" (any)
+Predicate → "Visible=true" | "Id='" <string> "'" | "Enabled=false"
+Action
+→ "ApplyTheme('Fluent')" | "SetPosition(x,y)" | "Lock()"
+
+2. Реализуйте AST-ноды, соответствующие паттерну Interpreter:
+Базовый интерфейс IExpression: void Interpret(UIInterpreterContext context);
+Terminal expressions: TypeSelectorExpression, PredicateExpression, ActionExpression.
+Non-terminal expressions: SelectExpression, WhereExpression, ExecuteExpression,
+ChainExpression.
+3. UIInterpreterContext должен содержать ссылки на:
+Facade (для доступа к дереву и итераторам).
+CommandManager (для постановки сгенерированных команд в историю).
+IApplicationTelemetry (Singleton) для логирования парсинга/выполнения.
+4. Интеграция с существующими паттернами:
+SelectExpression использует IIteratorFactory для обхода дерева и фильтрации узлов.
+ActionExpression генерирует соответствующие IUICommand и передаёт их в
+CommandManager.
+WhereExpression валидирует предикаты через существующий Chain of Responsibility
+(или его аналог в виде валидационного обработчика).
+Facade.ExecuteDsl(string script) выступает точкой входа: парсит строку, строит AST,
+вызывает Interpret(context).
+5. Запрещено:
+Использовать Regex.Split или string.Split для полной интерпретации грамматики.
+Хардкодить логику выполнения внутри парсера. Парсер только строит AST. Исполнение
+только в Interpret().
+Позволять Interpret() напрямую изменять компоненты без делегирования в Command.
+
+Технические ограничения
+Парсер должен быть рекурсивным descent или explicit stack-based. Явно документируйте выбор.
+Все выражения должны быть readonly record/class с init-свойствами.
+Обработка ошибок: ParseException с указанием позиции в строке, ожидаемого токена и
+контекста.
+
+Часть 24: Сквозная интеграция всех шестнадцати паттернов
+1. Создайте DslSimulationRunner, который:
+Строит дерево через Facade + Builder, применяет Flyweight стили, оборачивает части в
+Proxy и Decorator.
+3/4
+
+Выполняет DSL-скрипт: SELECT <Button> WHERE Visible=true -> EXECUTE
+ApplyTheme('Fluent') -> SetPosition(10,20).
+Скрипт парсится, строится AST, интерпретируется в контексте.
+SelectExpression использует FilteredIterator для обхода.
+ActionExpression генерирует MacroCommand, передаёт в CommandManager.
+Демонстрирует Undo() на сгенерированных командах.
+Фиксирует метрики: время парсинга, количество пройденных узлов, выполненных/
+отменённых команд, потребление памяти AST.
+2. Реализуйте экспериментальную валидацию (обязательно):
+Iterator performance: Сравните время обхода DepthFirstIterator (явная реализация) vs
+yield return эквивалента на дереве из 10 000 узлов. Ожидаемый overhead ручной
+реализации: ≤25% (JIT-инлайнинг MoveNext может нивелировать разницу).
+Interpreter throughput: Замерьте время парсинга/интерпретации 1 000 идентичных
+скриптов. Сравните с ручным императивным выполнением тех же операций. Ожидаемый
+overhead DSL: ~30–50% (обусловлен AST-аллокациями и виртуальными вызовами
+Interpret).
+Используйте BenchmarkDotNet. Документируйте warmup, погрешность, GC-давление.
+3. Напишите минимум 14 unit-тестов:
+Iterator: MoveNext() корректно пропускает VirtualProxy без материализации.
+Iterator: FilteredIterator возвращает только узлы, удовлетворяющие предикату.
+Iterator: Reset() восстанавливает состояние без пересоздания.
+Interpreter: парсер корректно строит AST для SELECT...WHERE...EXECUTE....
+Interpreter: ParseException при синтаксической ошибке с указанием позиции.
+Interpreter: ActionExpression генерирует валидный IUICommand, попадающий в
+CommandManager.
+Interpreter: ChainExpression выполняет действия последовательно, генерирует
+MacroCommand.
+Интеграция: DSL → Iterator → Command → Singleton логирование → консистентное
+состояние.
+Тест на отсутствие memory leak при 50 000 парсингах/интерпретациях.
+Тест на Dispose() итератора (очистка стека/очереди).
+Тест на OCP: добавление нового Action/Predicate не ломает парсер.
+Тест на потокобезопасность CommandManager при параллельной интерпретации (через
+lock).
+Тест на корректную работу Decorator-узлов при обходе итератором.
+Тест на валидацию null/пустых скриптов/невалидных предикатов.
+
+4/4
+
+
